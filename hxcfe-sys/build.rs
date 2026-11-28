@@ -72,6 +72,12 @@ fn add_common_defines(build: &mut cc::Build) {
         .define("XML_GE", "1")
         .define("XML_DTD", "1")
         .warnings(false);
+    // Android's libc (Bionic) declares pthread_attr_setinheritsched from API level 28 only, and
+    // libhxcadaptor calls it for its threads: a no-op there (the thread inherits its creator's
+    // scheduling), so that the library builds for any API level.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        build.define("pthread_attr_setinheritsched(attr,inherit)", "0");
+    }
 }
 
 /// Ensures the vendored HxC sources are present (git submodule initialized)
@@ -873,7 +879,7 @@ fn generate_image_format_enum(base: &PathBuf, out_path: &PathBuf) {
     code.push_str("        }\n");
     code.push_str("        let name = self.loader_name();\n");
     code.push_str("        let c_name = std::ffi::CString::new(name).ok()?;\n");
-    code.push_str("        let id = unsafe { crate::hxcfe_imgGetLoaderID(loader_ctx, c_name.as_ptr() as *mut i8) };\n");
+    code.push_str("        let id = unsafe { crate::hxcfe_imgGetLoaderID(loader_ctx, c_name.as_ptr() as *mut ::std::ffi::c_char) };\n");
     code.push_str("        if id >= 0 {\n");
     code.push_str("            Some(id)\n");
     code.push_str("        } else {\n");
@@ -1063,7 +1069,7 @@ fn generate_interface_mode_enum(base: &PathBuf, out_path: &PathBuf) {
     code.push_str("        let name = self.mode_name();\n");
     code.push_str("        let c_name = std::ffi::CString::new(name)\n");
     code.push_str("            .expect(\"Interface mode name contains null byte\");\n");
-    code.push_str("        let id = unsafe { crate::hxcfe_getFloppyInterfaceModeID(hxcfe_ctx, c_name.as_ptr() as *mut i8) };\n");
+    code.push_str("        let id = unsafe { crate::hxcfe_getFloppyInterfaceModeID(hxcfe_ctx, c_name.as_ptr() as *mut ::std::ffi::c_char) };\n");
     code.push_str("        assert!(id >= 0, \"Interface mode '{}' not found in C library (got ID: {})\", name, id);\n");
     code.push_str("        id\n");
     code.push_str("    }\n");
@@ -1405,7 +1411,7 @@ fn generate_disk_layout_enum(base: &PathBuf, out_path: &PathBuf) {
     code.push_str("        let name = self.layout_name();\n");
     code.push_str("        let c_name = std::ffi::CString::new(name)\n");
     code.push_str("            .expect(\"Layout name contains null byte\");\n");
-    code.push_str("        let id = unsafe { crate::hxcfe_getXmlLayoutID(hxcfe_xmlldr, c_name.as_ptr() as *mut i8) };\n");
+    code.push_str("        let id = unsafe { crate::hxcfe_getXmlLayoutID(hxcfe_xmlldr, c_name.as_ptr() as *mut ::std::ffi::c_char) };\n");
     code.push_str("        assert!(id >= 0, \"Layout '{}' not found in C library (got ID: {})\", name, id);\n");
     code.push_str("        id\n");
     code.push_str("    }\n");
