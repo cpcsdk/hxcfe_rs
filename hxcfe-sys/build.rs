@@ -72,6 +72,12 @@ fn add_common_defines(build: &mut cc::Build) {
         .define("XML_GE", "1")
         .define("XML_DTD", "1")
         .warnings(false);
+    // Android's libc (Bionic) declares pthread_attr_setinheritsched from API level 28 only, and
+    // libhxcadaptor calls it for its threads: a no-op there (the thread inherits its creator's
+    // scheduling), so that the library builds for any API level.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        build.define("pthread_attr_setinheritsched(attr,inherit)", "0");
+    }
 }
 
 /// Ensures the vendored HxC sources are present (git submodule initialized)
@@ -303,6 +309,10 @@ fn generate_bindings(
         .clang_arg(format!("-I{}", libhxcadaptor_sources.display()))
         .header("wrapper.h")
         .clang_arg(format!("--target={}", env::var("TARGET").unwrap()))
+        .clang_args(emscripten_header_args())
+        // libc's, unused by the API, and laid out differently by clang and Rust on wasm32 (its
+        // layout test fails there)
+        .blocklist_type("max_align_t")
         .generate_cstr(true)
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
 
@@ -326,6 +336,39 @@ fn generate_bindings(
     bindings
         .write_to_file(out_path.join("bindings.rs"))
         .expect("Couldn't write bindings!");
+}
+
+/// For an Emscripten target, what makes bindgen read Emscripten's system headers rather than the
+/// host's: the `--sysroot` and the `-Xclang -iwithsysroot...` includes that `emcc --cflags` gives
+/// (its `-mllvm` code generation flags are left out), and default visibility. Nothing for other
+/// targets.
+fn emscripten_header_args() -> Vec<String> {
+    if !env::var("TARGET").is_ok_and(|target| target.contains("emscripten")) {
+        return Vec::new();
+    }
+    let emcc = if cfg!(windows) { "emcc.bat" } else { "emcc" };
+    let output = std::process::Command::new(emcc)
+        .arg("--cflags")
+        .output()
+        .expect("emcc --cflags: Emscripten must be installed (emsdk_env) to build for wasm32-unknown-emscripten");
+    let cflags = String::from_utf8_lossy(&output.stdout).into_owned();
+    // clang gives WebAssembly targets hidden visibility by default, and bindgen skips the functions
+    // that are not visible: none would be bound
+    let mut args = vec!["-fvisibility=default".to_owned()];
+    let mut words = cflags.split_whitespace();
+    while let Some(word) = words.next() {
+        if word.starts_with("--sysroot") {
+            args.push(word.to_owned());
+        } else if word == "-Xclang" {
+            if let Some(next) = words.next() {
+                if next.starts_with("-iwithsysroot") {
+                    args.push(word.to_owned());
+                    args.push(next.to_owned());
+                }
+            }
+        }
+    }
+    args
 }
 
 fn build_wasm(
@@ -365,7 +408,10 @@ fn build_wasm(
     eprintln!("Found {} C files in libhxcadaptor", c_files.len());
 
     // Add libhxcfe C files - skip USB support entirely for WASM
-    let wasm_exclusions = &["usb", "USB", "ftdi", "FTDI", "nt4_dev.c"];
+    // the USB/FTDI sources, and the Windows-only ones the native build leaves out too
+    let wasm_exclusions = &[
+        "usb", "USB", "ftdi", "FTDI", "nt4_dev.c", "iowin32.c", "/Win32/", "\\Win32\\",
+    ];
     c_files.extend(collect_c_files(sources_dir, wasm_exclusions));
 
     eprintln!(
@@ -382,10 +428,10 @@ fn build_wasm(
     add_common_includes(&mut build, sources_dir, base, libhxcadaptor_sources);
     add_common_defines(&mut build);
 
-    // Emscripten/WASM-specific: Don't use arc4random_buf as it's not available in all emscripten versions
-    // Expat will fall back to other entropy sources (getrandom, /dev/urandom, etc.)
-    // or use a weaker PRNG if needed
-    // build.define("HAVE_ARC4RANDOM_BUF", None);  // Disabled - not available in emscripten
+    // Expat's entropy (its hash salt): Emscripten emulates /dev/urandom (crypto.getRandomValues in
+    // a page, Node's crypto otherwise); expat refuses to build without a source
+    // (arc4random_buf is not in every Emscripten version)
+    build.define("XML_DEV_URANDOM", None);
 
     // WASM optimization flags
     if target.contains("wasm32") {
@@ -873,7 +919,7 @@ fn generate_image_format_enum(base: &PathBuf, out_path: &PathBuf) {
     code.push_str("        }\n");
     code.push_str("        let name = self.loader_name();\n");
     code.push_str("        let c_name = std::ffi::CString::new(name).ok()?;\n");
-    code.push_str("        let id = unsafe { crate::hxcfe_imgGetLoaderID(loader_ctx, c_name.as_ptr() as *mut i8) };\n");
+    code.push_str("        let id = unsafe { crate::hxcfe_imgGetLoaderID(loader_ctx, c_name.as_ptr() as *mut ::std::ffi::c_char) };\n");
     code.push_str("        if id >= 0 {\n");
     code.push_str("            Some(id)\n");
     code.push_str("        } else {\n");
@@ -1063,7 +1109,7 @@ fn generate_interface_mode_enum(base: &PathBuf, out_path: &PathBuf) {
     code.push_str("        let name = self.mode_name();\n");
     code.push_str("        let c_name = std::ffi::CString::new(name)\n");
     code.push_str("            .expect(\"Interface mode name contains null byte\");\n");
-    code.push_str("        let id = unsafe { crate::hxcfe_getFloppyInterfaceModeID(hxcfe_ctx, c_name.as_ptr() as *mut i8) };\n");
+    code.push_str("        let id = unsafe { crate::hxcfe_getFloppyInterfaceModeID(hxcfe_ctx, c_name.as_ptr() as *mut ::std::ffi::c_char) };\n");
     code.push_str("        assert!(id >= 0, \"Interface mode '{}' not found in C library (got ID: {})\", name, id);\n");
     code.push_str("        id\n");
     code.push_str("    }\n");
@@ -1405,7 +1451,7 @@ fn generate_disk_layout_enum(base: &PathBuf, out_path: &PathBuf) {
     code.push_str("        let name = self.layout_name();\n");
     code.push_str("        let c_name = std::ffi::CString::new(name)\n");
     code.push_str("            .expect(\"Layout name contains null byte\");\n");
-    code.push_str("        let id = unsafe { crate::hxcfe_getXmlLayoutID(hxcfe_xmlldr, c_name.as_ptr() as *mut i8) };\n");
+    code.push_str("        let id = unsafe { crate::hxcfe_getXmlLayoutID(hxcfe_xmlldr, c_name.as_ptr() as *mut ::std::ffi::c_char) };\n");
     code.push_str("        assert!(id >= 0, \"Layout '{}' not found in C library (got ID: {})\", name, id);\n");
     code.push_str("        id\n");
     code.push_str("    }\n");
